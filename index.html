@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Talk to Agent</title>
+  <style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      background-color: #f9fafb;
+    }
+    .controls {
+      display: flex;
+      gap: 12px;
+    }
+    button {
+      padding: 14px 28px;
+      font-size: 16px;
+      font-weight: 600;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    #startBtn {
+      background-color: #111827;
+      color: #ffffff;
+    }
+    #startBtn:disabled {
+      background-color: #9ca3af;
+      cursor: not-allowed;
+    }
+    #stopBtn {
+      background-color: #ef4444;
+      color: #ffffff;
+    }
+    #stopBtn:disabled {
+      background-color: #fca5a5;
+      cursor: not-allowed;
+    }
+    #status {
+      margin-top: 16px;
+      color: #374151;
+      font-size: 15px;
+    }
+  </style>
+</head>
+<body>
+  <div class="controls">
+    <button id="startBtn">Start Conversation</button>
+    <button id="stopBtn" disabled>End Conversation</button>
+  </div>
+  <p id="status">Status: Disconnected</p>
+
+  <script>
+    const AGENT_ID = "agent_6301m9shwh2efa096ptmdgwrenyr";
+    let ws, audioCtx, mediaStream, processor;
+    let audioQueue = [];
+    let isPlaying = false;
+
+    document.getElementById("startBtn").onclick = async () => {
+      document.getElementById("status").innerText = "Status: Connecting...";
+      
+      // 1. Connect directly to the public WebSocket endpoint
+      ws = new WebSocket(`wss://api.elevenlabs.io/v1/convai/conversation?agent_id=${AGENT_ID}`);
+
+      ws.onopen = async () => {
+        try {
+          // 2. Capture microphone audio at 16kHz PCM
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+          mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          
+          document.getElementById("status").innerText = "Status: Connected (Speak now)";
+          document.getElementById("startBtn").disabled = true;
+          document.getElementById("stopBtn").disabled = false;
+
+          const source = audioCtx.createMediaStreamSource(mediaStream);
+          processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+          processor.onaudioprocess = (e) => {
+            if (ws.readyState !== WebSocket.OPEN) return;
+            const float32 = e.inputBuffer.getChannelData(0);
+            const int16 = new Int16Array(float32.length);
+            for (let i = 0; i < float32.length; i++) {
+              int16[i] = Math.max(-1, Math.min(1, float32[i])) * 0x7FFF;
+            }
+            const base64 = btoa(String.fromCharCode(...new Uint8Array(int16.buffer)));
+            ws.send(JSON.stringify({ user_audio_chunk: base64 }));
+          };
+
+          source.connect(processor);
+          processor.connect(audioCtx.destination);
+        } catch (err) {
+          document.getElementById("status").innerText = "Status: Microphone access denied";
+          stopConversation();
+        }
+      };
+
+      // 3. Handle incoming audio, interruptions, and pings from ElevenLabs
+      ws.onmessage = (event) => {
+        const data = JSON.parse(event.data);
+        if (data.type === "ping") {
+          ws.send(JSON.stringify({ type: "pong", event_id: data.ping_event.event_id }));
+        } else if (data.type === "interruption") {
+          audioQueue = []; // Clear queued audio if user interrupts the agent
+        } else if (data.type === "audio" && data.audio_event?.audio_base_64) {
+          audioQueue.push(data.audio_event.audio_base_64);
+          playNextAudio();
+        }
+      };
+
+      ws.onerror = () => {
+        document.getElementById("status").innerText = "Status: Connection error (Check if agent is public)";
+      };
+
+      ws.onclose = () => stopConversation();
+    };
+
+    document.getElementById("stopBtn").onclick = () => stopConversation();
+
+    function stopConversation() {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.close();
+      if (processor) processor.disconnect();
+      if (mediaStream) mediaStream.getTracks().forEach(t => t.stop());
+      audioQueue = [];
+      isPlaying = false;
+      document.getElementById("status").innerText = "Status: Disconnected";
+      document.getElementById("startBtn").disabled = false;
+      document.getElementById("stopBtn").disabled = true;
+    }
+
+    // 4. Decode and play 16kHz PCM audio chunks returned by the agent
+    async function playNextAudio() {
+      if (isPlaying || audioQueue.length === 0) return;
+      isPlaying = true;
+      const base64 = audioQueue.shift();
+      const binary = atob(base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      
+      const int16 = new Int16Array(bytes.buffer);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
+
+      const buffer = audioCtx.createBuffer(1, float32.length, 16000);
+      buffer.getChannelData(0).set(float32);
+      const source = audioCtx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(audioCtx.destination);
+      source.onended = () => { isPlaying = false; playNextAudio(); };
+      source.start();
+    }
+  </script>
+</body>
+</html>
